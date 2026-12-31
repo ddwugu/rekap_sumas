@@ -382,13 +382,18 @@ from functools import lru_cache
 R_MERC = 6378137.0
 HALF = math.pi * R_MERC
 BASEMAPS = {
-    "Satelit (Esri World Imagery)": ("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    # blankTile=false → Esri balas 404 (bukan gambar "Map data not yet available") kalau citra belum ada
+    "Satelit (Esri World Imagery)": ("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}?blankTile=false",
                                      "Basemap: Esri World Imagery", 19),
-    "Topografi (Esri World Topo)": ("https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}",
+    "Satelit + Label Jalan (Esri)": ("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}?blankTile=false",
+                                     "Basemap: Esri World Imagery, Esri Reference", 19),
+    "Topografi (Esri World Topo)": ("https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}?blankTile=false",
                                     "Basemap: Esri World Topographic", 19),
     "OpenStreetMap": ("https://tile.openstreetmap.org/{z}/{x}/{y}.png", "Basemap: © OpenStreetMap contributors", 19),
     "Tanpa basemap": (None, "", 0),
 }
+ESRI_LABELS = ("https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}?blankTile=false",
+               "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}?blankTile=false")
 
 
 def to_merc(lon, lat):
@@ -409,40 +414,91 @@ def _span_m(targets):
     return max(float(haversine_vec(min(lats), min(lons), np.array([max(lats)]), np.array([max(lons)]))[0]), 1.0)
 
 
-@lru_cache(maxsize=2048)
-def _tile(url, z, x, y):
+def _is_placeholder(arr):
+    """Tile 'Map data not yet available' / kosong: hampir tanpa warna dan seragam."""
+    sat = (arr.max(axis=2).astype(int) - arr.min(axis=2)).mean()
+    return sat < 4 and arr.mean() > 150
+
+
+@lru_cache(maxsize=4096)
+def _tile(url, z, x, y, rgba=False):
+    """Satu tile → numpy array (256x256), atau None kalau citra belum tersedia."""
     import requests
     from PIL import Image
-    r = requests.get(url.format(z=z, x=x, y=y), timeout=15,
+    r = requests.get(url.format(z=z, x=x, y=y), timeout=20,
                      headers={"User-Agent": "rekap-sumas-map/1.0 (streamlit)"})
+    if r.status_code in (404, 204) or not r.content:
+        return None
     r.raise_for_status()
-    return Image.open(io.BytesIO(r.content)).convert("RGB")
+    im = Image.open(io.BytesIO(r.content)).convert("RGBA" if rgba else "RGB").resize((256, 256))
+    arr = np.asarray(im)
+    if not rgba and _is_placeholder(arr):
+        return None
+    return arr
 
 
-def fetch_basemap(key, x0, x1, y0, y1, px_target=1800):
-    """Ambil & gabung tile XYZ untuk extent Web Mercator. Return (img, extent) atau (None, None)."""
+def _tile_range(z, x0, x1, y0, y1):
+    n = 2 ** z
+    tx0, tx1 = int((x0 + HALF) / (2 * HALF) * n), int((x1 + HALF) / (2 * HALF) * n)
+    ty0, ty1 = int((HALF - y1) / (2 * HALF) * n), int((HALF - y0) / (2 * HALF) * n)
+    return tx0, tx1, ty0, ty1
+
+
+def auto_zoom(key, x0, x1, px_target):
+    zmax = BASEMAPS[key][2]
+    return int(np.clip(math.ceil(math.log2(2 * HALF * px_target / (256 * (x1 - x0)))), 1, zmax))
+
+
+def fetch_basemap(key, x0, x1, y0, y1, px_target=1800, zoom=None):
+    """
+    Ambil & gabung tile XYZ untuk extent Web Mercator.
+    zoom=None → otomatis (sesuai resolusi output). Kalau citra di zoom itu belum tersedia,
+    turun 1 level sampai semua tile ada (maks 6 level).
+    Return (img, extent, z_dipakai) atau (None, None, None).
+    """
     url, _, zmax = BASEMAPS[key]
     if not url:
-        return None, None
-    from PIL import Image
-    width = x1 - x0
-    z = int(np.clip(round(math.log2(2 * HALF * px_target / (256 * width))), 1, zmax))
-    while True:
-        n = 2 ** z
-        tx0, tx1 = int((x0 + HALF) / (2 * HALF) * n), int((x1 + HALF) / (2 * HALF) * n)
-        ty0, ty1 = int((HALF - y1) / (2 * HALF) * n), int((HALF - y0) / (2 * HALF) * n)
-        if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) <= 64 or z <= 1:
+        return None, None, None
+    z = int(zoom) if zoom else auto_zoom(key, x0, x1, px_target)
+    while z > 1:  # batasi jumlah tile
+        tx0, tx1, ty0, ty1 = _tile_range(z, x0, x1, y0, y1)
+        if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) <= 100:
             break
         z -= 1
-    coords = [(x, y) for y in range(ty0, ty1 + 1) for x in range(tx0, tx1 + 1)]
-    with ThreadPoolExecutor(8) as ex:
-        tiles = list(ex.map(lambda c: _tile(url, z, c[0], c[1]), coords))
-    mosaic = Image.new("RGB", ((tx1 - tx0 + 1) * 256, (ty1 - ty0 + 1) * 256))
-    for (x, y), im in zip(coords, tiles):
-        mosaic.paste(im.resize((256, 256)), ((x - tx0) * 256, (y - ty0) * 256))
+    best = None
+    for zt in range(z, max(z - 6, 1) - 1, -1):
+        tx0, tx1, ty0, ty1 = _tile_range(zt, x0, x1, y0, y1)
+        coords = [(x, y) for y in range(ty0, ty1 + 1) for x in range(tx0, tx1 + 1)]
+        with ThreadPoolExecutor(8) as ex:
+            tiles = list(ex.map(lambda c: _tile(url, zt, c[0], c[1]), coords))
+        n_ok = sum(t is not None for t in tiles)
+        if best is None or n_ok / len(tiles) > best[0]:
+            best = (n_ok / len(tiles), zt, (tx0, tx1, ty0, ty1), coords, tiles)
+        if n_ok == len(tiles):
+            break
+    if best[0] == 0:
+        return None, None, None
+    _, zt, (tx0, tx1, ty0, ty1), coords, tiles = best
+    mosaic = np.full(((ty1 - ty0 + 1) * 256, (tx1 - tx0 + 1) * 256, 3), 230, np.uint8)
+    for (x, y), t in zip(coords, tiles):
+        if t is not None:
+            mosaic[(y - ty0) * 256:(y - ty0 + 1) * 256, (x - tx0) * 256:(x - tx0 + 1) * 256] = t
+    if key.startswith("Satelit + Label"):  # tumpuk label jalan & nama tempat
+        mosaic = mosaic.astype(float)
+        for lurl in ESRI_LABELS:
+            with ThreadPoolExecutor(8) as ex:
+                lt = list(ex.map(lambda c: _tile(lurl, zt, c[0], c[1], True), coords))
+            for (x, y), t in zip(coords, lt):
+                if t is None:
+                    continue
+                sl = (slice((y - ty0) * 256, (y - ty0 + 1) * 256), slice((x - tx0) * 256, (x - tx0 + 1) * 256))
+                a_ = t[..., 3:4] / 255.0
+                mosaic[sl] = mosaic[sl] * (1 - a_) + t[..., :3] * a_
+        mosaic = mosaic.clip(0, 255).astype(np.uint8)
+    n = 2 ** zt
     ext = (tx0 / n * 2 * HALF - HALF, (tx1 + 1) / n * 2 * HALF - HALF,
            HALF - (ty1 + 1) / n * 2 * HALF, HALF - ty0 / n * 2 * HALF)
-    return np.asarray(mosaic), ext
+    return mosaic, ext, zt
 
 
 def _dms(v, pos_lbl, neg_lbl):
@@ -516,13 +572,20 @@ def render_map(res, o):
     ax.set_facecolor("#F4F4F0")
 
     attrib = BASEMAPS[o["basemap"]][1]
-    try:
-        img, ext = fetch_basemap(o["basemap"], x0, x1, y0, y1)
-        if img is not None:
-            ax.imshow(img, extent=ext, interpolation="bilinear", zorder=0)
-    except Exception as e:  # noqa: BLE001
-        warn = f"Basemap gagal dimuat ({e}). Peta dibuat tanpa basemap."
-        attrib = ""
+    zinfo = None
+    if BASEMAPS[o["basemap"]][0]:
+        try:
+            # zoom dihitung dari DPI file akhir → preview & hasil download sama tajamnya
+            px = map_rect[2] * fw * o.get("final_dpi", o["dpi"])
+            img, ext, zinfo = fetch_basemap(o["basemap"], x0, x1, y0, y1, px, o.get("zoom"))
+            if img is not None:
+                ax.imshow(img, extent=ext, interpolation="lanczos", zorder=0)
+            else:
+                warn = "Citra basemap belum tersedia di area ini. Coba basemap lain atau kecilkan zoom."
+                attrib = ""
+        except Exception as e:  # noqa: BLE001
+            warn = f"Basemap gagal dimuat ({e}). Peta dibuat tanpa basemap."
+            attrib = ""
     ax.set_xlim(x0, x1)
     ax.set_ylim(y0, y1)
 
@@ -714,9 +777,12 @@ def render_map(res, o):
 
     out_png, out_pdf = io.BytesIO(), io.BytesIO()
     fig.savefig(out_png, format="png", dpi=o["dpi"])
-    fig.savefig(out_pdf, format="pdf")
+    if o.get("pdf", True):
+        fig.savefig(out_pdf, format="pdf", dpi=o["dpi"])
     plt.close(fig)
-    return out_png.getvalue(), out_pdf.getvalue(), warn
+    if zinfo and o.get("zoom") and zinfo < int(o["zoom"]):
+        warn = (warn + " " if warn else "") + f"Citra zoom {o['zoom']} belum tersedia, dipakai zoom {zinfo}."
+    return out_png.getvalue(), out_pdf.getvalue(), warn, zinfo
 
 
 # ── UI ───────────────────────────────────────────────────────────────────────
@@ -790,8 +856,8 @@ def main():
         res = run_process(f_target, acuan_inputs, poly_inputs, use_poly)
         if res:
             st.session_state["res"] = res
-            st.session_state.pop("map_png", None)
-            st.session_state.pop("map_pdf", None)
+            st.session_state.pop("map_prev", None)
+            st.session_state.pop("map_file", None)
 
     res = st.session_state.get("res")
     if res:
@@ -923,7 +989,10 @@ def map_section(res):
         c1, c2, c3 = st.columns(3)
         basemap = c1.selectbox("Basemap", list(BASEMAPS.keys()), key="m_base")
         orient = c1.radio("Orientasi kertas", ["Landscape", "Portrait"], horizontal=True, key="m_orient")
-        dpi = c1.select_slider("Resolusi (DPI)", [100, 150, 200, 300], value=200, key="m_dpi")
+        zoom_opt = c1.selectbox("Zoom basemap", ["Otomatis", 14, 15, 16, 17, 18, 19], key="m_zoom",
+                                help="Otomatis = setajam mungkin sesuai resolusi file. Kalau citra belum ada "
+                                     "di zoom itu, app turun zoom sendiri.")
+        dpi = c1.select_slider("Resolusi file download (DPI)", [150, 200, 300], value=300, key="m_dpi")
         show_legend = c2.checkbox("Legenda", True, key="m_leg")
         show_north = c2.checkbox("Arah utara", True, key="m_north")
         show_scale = c2.checkbox("Skala", True, key="m_scale")
@@ -969,26 +1038,55 @@ def map_section(res):
                 "lw": c5.slider("Tebal garis", 0.5, 5.0, 1.5, 0.5, key=f"lp_lw{i}"),
                 "name": p["name"], "geom": p["geom"]})
 
-    if st.button("🖼️ Render Peta", type="primary", width="stretch"):
-        opts = dict(title=title, subtitle=subtitle, notes=notes, source=source, author=author, date=date,
-                    org=instansi, basemap=basemap, orient=orient, dpi=dpi, legend=show_legend,
-                    north=show_north, scale=show_scale, grid=show_grid, lines=show_lines, panel=show_panel,
-                    buf_m=buf_m, label_size=label_size, target=tgt, layers=layers, polys=pstyles)
-        with st.spinner("Membuat peta..."):
-            png, pdf, warn = render_map(res, opts)
-        if warn:
-            st.warning(warn)
-        st.session_state["map_png"], st.session_state["map_pdf"] = png, pdf
+    opts = dict(title=title, subtitle=subtitle, notes=notes, source=source, author=author, date=date,
+                org=instansi, basemap=basemap, orient=orient, dpi=dpi, legend=show_legend,
+                north=show_north, scale=show_scale, grid=show_grid, lines=show_lines, panel=show_panel,
+                buf_m=buf_m, label_size=label_size, target=tgt, layers=layers, polys=pstyles,
+                zoom=None if zoom_opt == "Otomatis" else int(zoom_opt), final_dpi=dpi)
+    key = _opts_key(opts)
 
-    if st.session_state.get("map_png"):
-        st.image(st.session_state["map_png"], width="stretch")
+    st.markdown("#### 👁️ Preview")
+    c1, c2 = st.columns([1, 3])
+    live = c1.toggle("Preview otomatis", True, key="m_live",
+                     help="Peta langsung digambar ulang setiap pengaturan berubah (resolusi preview lebih rendah).")
+    if not live:
+        c2.button("🔄 Perbarui preview", key="m_refresh")
+    prev = st.session_state.get("map_prev")
+    want = live or st.session_state.get("m_refresh") or prev is None
+    if want and (prev is None or prev[0] != key):
+        with st.spinner("Menggambar peta..."):
+            png, _, warn, z = render_map(res, {**opts, "dpi": 110, "pdf": False})
+        st.session_state["map_prev"] = prev = (key, png, warn, z)
+    if prev:
+        if prev[0] != key:
+            st.info("Pengaturan berubah. Klik 🔄 Perbarui preview untuk melihat hasilnya.")
+        if prev[2]:
+            st.warning(prev[2])
+        st.image(prev[1], width="stretch",
+                 caption=f"Preview (zoom basemap {prev[3]})" if prev[3] else "Preview")
+
+    st.markdown("#### 💾 Simpan")
+    if st.button(f"📦 Siapkan file download ({dpi} DPI)", type="primary", width="stretch"):
+        with st.spinner(f"Membuat PNG & PDF {dpi} DPI..."):
+            png, pdf, warn, _ = render_map(res, opts)
+        st.session_state["map_file"] = (key, png, pdf)
+    mf = st.session_state.get("map_file")
+    if mf:
+        if mf[0] != key:
+            st.caption("⚠️ File di bawah dibuat dari pengaturan sebelumnya. Klik tombol di atas untuk membuat ulang.")
         c1, c2 = st.columns(2)
         fn = f"Peta_{res['tl']}".replace(" ", "_")
-        c1.download_button("📥 Download PNG", st.session_state["map_png"], f"{fn}.png", "image/png",
-                           width="stretch", type="primary")
-        c2.download_button("📥 Download PDF", st.session_state["map_pdf"], f"{fn}.pdf", "application/pdf",
-                           width="stretch")
+        c1.download_button("📥 Download PNG", mf[1], f"{fn}.png", "image/png", width="stretch", type="primary")
+        c2.download_button("📥 Download PDF", mf[2], f"{fn}.pdf", "application/pdf", width="stretch")
 
+
+def _opts_key(o):
+    """Sidik jari pengaturan peta (tanpa geometri) untuk tahu kapan harus gambar ulang."""
+    import hashlib
+    import json
+    slim = {k: v for k, v in o.items() if k != "polys"}
+    slim["polys"] = [{k: v for k, v in p.items() if k != "geom"} for p in o["polys"]]
+    return hashlib.md5(json.dumps(slim, sort_keys=True, default=str).encode()).hexdigest()
 
 if __name__ == "__main__":
     main()
