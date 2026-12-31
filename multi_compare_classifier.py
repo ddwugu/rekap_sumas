@@ -529,6 +529,294 @@ def _poly_paths(geom):
         yield Path(verts, codes)
 
 
+LAYOUTS = ["Peta besar + strip info di bawah", "Panel info di samping", "Peta saja (judul di atas)"]
+
+
+def _draw_strip(fig, rect, fw, fh, o, handles):
+    """Strip info tipis di bawah peta: [judul] | [legenda] | [keterangan & sumber]."""
+    import math as _m
+    import textwrap
+    from matplotlib.patches import Rectangle
+
+    hdr = o.get("hdr_color", "#1F4E78")
+    sa = fig.add_axes(rect)
+    sa.set_xticks([])
+    sa.set_yticks([])
+    sa.set_xlim(0, 1)
+    sa.set_ylim(0, 1)
+    for sp in sa.spines.values():
+        sp.set_linewidth(1.2)
+    T = sa.transAxes
+    w_in, h_in = rect[2] * fw, rect[3] * fh
+    u = 1 / (h_in * 72)  # 1 pt (vertikal)
+
+    has_leg = o["legend"] and handles
+    info = []
+    if o["notes"]:
+        info.append(("notes", o["notes"]))
+    meta = [f"Sumber data: {o['source']}" if o["source"] else "", "Sistem koordinat: WGS 84 (EPSG:4326)",
+            f"Dibuat oleh: {o['author']}" if o["author"] else "", f"Tanggal: {o['date']}" if o["date"] else ""]
+    meta = [m for m in meta if m]
+
+    # lebar kolom
+    c_title = 0.27
+    c_info = 0.27 if (o["notes"] or meta) else 0
+    c_leg = 1 - c_title - c_info
+
+    # ── kolom judul (blok warna) ──
+    sa.add_patch(Rectangle((0, 0), c_title, 1, transform=T, fc=hdr, ec="none"))
+    cw = c_title * w_in
+    parts = []
+    if o["org"]:
+        parts.append((o["org"], 7.5, "normal", "normal"))
+    for l in textwrap.wrap(o["title"], max(14, int(cw * 8.5))) or [" "]:
+        parts.append((l, 12, "bold", "normal"))
+    if o["subtitle"]:
+        for l in textwrap.wrap(o["subtitle"], max(18, int(cw * 15))):
+            parts.append((l, 7.5, "normal", "italic"))
+    total = sum(sz * 1.3 for _, sz, _, _ in parts) * u
+    y = 0.5 + total / 2
+    for txt, sz, wt, stl in parts:
+        sa.text(c_title / 2, y, txt, ha="center", va="top", fontsize=sz, fontweight=wt, style=stl,
+                color="white", transform=T)
+        y -= sz * 1.3 * u
+
+    # ── kolom legenda ──
+    if has_leg:
+        x = c_title + 0.012
+        sa.text(x, 1 - 7 * u, "LEGENDA", ha="left", va="top", fontsize=8, fontweight="bold", color=hdr,
+                transform=T)
+        rows = max(1, int((1 - 24 * u) / (13 * u)))
+        ncol = max(1, _m.ceil(len(handles) / rows))
+        leg = sa.legend(handles=handles, loc="upper left", bbox_to_anchor=(x - 0.004, 1 - 20 * u),
+                        frameon=False, fontsize=7, handlelength=1.6, labelspacing=0.45, borderaxespad=0,
+                        ncol=ncol, columnspacing=1.2, handletextpad=0.5)
+        fig.canvas.draw()
+        bb = leg.get_window_extent().transformed(T.inverted())
+        if bb.x1 > c_title + c_leg - 0.005:  # terlalu lebar → kecilkan font
+            for t in leg.get_texts():
+                t.set_fontsize(6)
+
+    # ── kolom info ──
+    if c_info:
+        x0 = 1 - c_info
+        sa.plot([x0, x0], [0.06, 0.94], color="#999999", lw=0.6, transform=T)
+        x = x0 + 0.012
+        y = 1 - 7 * u
+        wrap = int(c_info * w_in * 19)
+        if o["notes"]:
+            sa.text(x, y, "KETERANGAN", ha="left", va="top", fontsize=8, fontweight="bold", color=hdr, transform=T)
+            y -= 13 * u
+            nt = "\n".join(sum((textwrap.wrap(l, wrap) or [""] for l in o["notes"].splitlines()), []))
+            t = sa.text(x, y, nt, ha="left", va="top", fontsize=6.5, transform=T, linespacing=1.3)
+            fig.canvas.draw()
+            y = t.get_window_extent().transformed(T.inverted()).y0 - 4 * u
+        mt = "\n".join(sum((textwrap.wrap(m, int(wrap * 1.1)) for m in meta), []))
+        sa.text(x, 5 * u, mt, ha="left", va="bottom", fontsize=5.6, color="#444444", transform=T, linespacing=1.3)
+
+
+def _draw_inset(fig, ia, o, view, k, targets, side_in):
+    """Peta inset: area lebih luas + kotak merah = area peta utama."""
+    import matplotlib.patheffects as pe
+    from matplotlib.patches import Rectangle
+    x0, x1, y0, y1 = view
+    side = side_in
+    cxm, cym = (x0 + x1) / 2, (y0 + y1) / 2
+    half = max((x1 - x0), (y1 - y0)) * o.get("inset_scale", 6) / 2
+    half = max(half, 1500 * k)
+    ix0, ix1, iy0, iy1 = cxm - half, cxm + half, cym - half, cym + half
+    ia.set_xlim(ix0, ix1)
+    ia.set_ylim(iy0, iy1)
+    ia.set_facecolor("#EEEEEE")
+    try:
+        if BASEMAPS[o["basemap"]][0]:
+            img, ext, _ = fetch_basemap(o["basemap"], ix0, ix1, iy0, iy1, side * 220)
+            if img is not None:
+                ia.imshow(img, extent=ext, interpolation="lanczos", zorder=0)
+    except Exception:  # noqa: BLE001
+        pass
+    from shapely.geometry import box as sbox
+    lo0, la0 = from_merc(ix0, iy0)
+    lo1, la1 = from_merc(ix1, iy1)
+    vbox = sbox(float(lo0), float(la0), float(lo1), float(la1))
+    from matplotlib.patches import PathPatch
+    for p in o["polys"]:
+        if not p["show"]:
+            continue
+        g = p["geom"].intersection(vbox.buffer(0.05))
+        if g.is_empty:
+            continue
+        for path in _poly_paths(g):
+            ia.add_patch(PathPatch(path, fc="none", ec=p["color"], lw=0.9, zorder=2))
+    ia.set_xlim(ix0, ix1)
+    ia.set_ylim(iy0, iy1)
+    ia.add_patch(Rectangle((x0, y0), x1 - x0, y1 - y0, fc="none", ec="red", lw=1.6, zorder=4))
+    tx_, ty_ = to_merc([t["lon"] for t in targets], [t["lat"] for t in targets])
+    ia.scatter(tx_, ty_, s=6, c=o["target"]["color"], zorder=5)
+    ia.set_xticks([])
+    ia.set_yticks([])
+    for sp in ia.spines.values():
+        sp.set_linewidth(1)
+    km = (ix1 - ix0) / k / 1000
+    ia.text(0.03, 0.03, f"± {km:.1f} km", transform=ia.transAxes, fontsize=5.5, color="white",
+            path_effects=[pe.withStroke(linewidth=1.5, foreground="black")])
+    ia.text(0.97, 0.03, "□ area peta", transform=ia.transAxes, fontsize=5.5, color="white", ha="right",
+            path_effects=[pe.withStroke(linewidth=1.5, foreground="red")])
+
+
+def _draw_panel(fig, ax, pan_rect, fw, fh, land, o, res, handles, view, k):
+    """Panel info gaya layout GIS: header, legenda, tabel koordinat, peta inset, keterangan, footer."""
+    import textwrap
+    import matplotlib.patheffects as pe
+    from matplotlib.patches import Rectangle
+
+    hdr = o.get("hdr_color", "#1F4E78")
+    pa = fig.add_axes(pan_rect)
+    pa.set_xticks([])
+    pa.set_yticks([])
+    pa.set_xlim(0, 1)
+    pa.set_ylim(0, 1)
+    for sp in pa.spines.values():
+        sp.set_linewidth(1.2)
+    T = pa.transAxes
+    ph_in = pan_rect[3] * fh           # tinggi panel (inci)
+    u = 1 / (ph_in * 72)                # 1 pt dalam satuan panel
+    pw_in = pan_rect[2] * fw
+
+    def section(x, y, w, text):
+        pa.add_patch(Rectangle((x, y - 15 * u), w, 15 * u, transform=T, fc=hdr, ec="none", alpha=0.12))
+        pa.text(x + 0.015, y - 7.5 * u, text, ha="left", va="center", fontsize=8.5, fontweight="bold",
+                color=hdr, transform=T)
+        return y - 20 * u
+
+    def measure(artist):
+        fig.canvas.draw()
+        return artist.get_window_extent().transformed(T.inverted())
+
+    # ── header ──
+    wrap_t = int(pw_in * 15)
+    lines = []
+    if o["org"]:
+        lines.append((o["org"], 8, "normal"))
+    lines += [(l, 12.5, "bold") for l in textwrap.wrap(o["title"], max(18, int(pw_in * 8.5)))] or [(" ", 12, "bold")]
+    h_hdr = sum(sz * 1.35 for _, sz, _ in lines) * u + 16 * u
+    pa.add_patch(Rectangle((0, 1 - h_hdr), 1, h_hdr, transform=T, fc=hdr, ec="none"))
+    y = 1 - 8 * u
+    for txt, sz, wt in lines:
+        pa.text(0.5, y, txt, ha="center", va="top", fontsize=sz, fontweight=wt, color="white", transform=T)
+        y -= sz * 1.35 * u
+    y = 1 - h_hdr - 6 * u
+    if o["subtitle"]:
+        stt = pa.text(0.5, y, "\n".join(textwrap.wrap(o["subtitle"], wrap_t)), ha="center", va="top",
+                      fontsize=8, style="italic", color="#333333", transform=T)
+        y = measure(stt).y0 - 6 * u
+    top_content = y
+
+    # ── footer (diukur dulu supaya tahu batas bawah) ──
+    foot = []
+    if o["source"]:
+        foot.append("Sumber data: " + o["source"])
+    foot.append("Sistem koordinat: WGS 84 (EPSG:4326)")
+    if o["author"]:
+        foot.append("Dibuat oleh: " + o["author"])
+    if o["date"]:
+        foot.append("Tanggal: " + o["date"])
+    fwrap = int(pw_in * 20)
+    ftxt = pa.text(0.03, 6 * u, "\n".join(sum((textwrap.wrap(f, fwrap) for f in foot), [])), ha="left",
+                   va="bottom", fontsize=6.3, color="#333333", transform=T, linespacing=1.35)
+    foot_top = measure(ftxt).y1 + 5 * u
+    pa.plot([0, 1], [foot_top, foot_top], color="black", lw=0.8, transform=T)
+
+    # kolom: landscape = 1 kolom bertumpuk; portrait = 3 kolom
+    cols = [(0.0, 1.0)] if land else [(0.0, 0.31), (0.31, 0.71), (0.71, 1.0)]
+    if not land:
+        for xs in (0.31, 0.71):
+            pa.plot([xs, xs], [foot_top, top_content + 2 * u], color="#999999", lw=0.6, transform=T)
+    ci = 0
+    cx0, cx1 = cols[0]
+    y = top_content
+
+    def next_col():
+        nonlocal ci, cx0, cx1, y
+        if land:
+            return
+        ci = min(ci + 1, len(cols) - 1)
+        cx0, cx1 = cols[ci]
+        y = top_content
+
+    pa.plot([0, 1], [top_content + 2 * u] * 2, color="black", lw=0.8, transform=T)
+
+    # ── legenda ──
+    if o["legend"] and handles:
+        y = section(cx0 + 0.02, y - 4 * u, cx1 - cx0 - 0.04, "LEGENDA")
+        ncol = 2 if (land and len(handles) > 7 and pw_in > 3) else 1
+        leg = pa.legend(handles=handles, loc="upper left", bbox_to_anchor=(cx0 + 0.02, y), frameon=False,
+                        fontsize=7.3, handlelength=1.8, labelspacing=0.55, borderaxespad=0, ncol=ncol,
+                        columnspacing=1.0)
+        y = measure(leg).y0 - 6 * u
+
+    # ── keterangan ──
+    if o["notes"]:
+        y = section(cx0 + 0.02, y - 2 * u, cx1 - cx0 - 0.04, "KETERANGAN")
+        cw = int((cx1 - cx0 - 0.05) * pw_in * 18)
+        nt = "\n".join(sum((textwrap.wrap(l, cw) or [""] for l in o["notes"].splitlines()), []))
+        tx = pa.text(cx0 + 0.03, y, nt, ha="left", va="top", fontsize=7, transform=T, linespacing=1.35)
+        y = measure(tx).y0 - 6 * u
+    next_col()
+
+    # ── tabel koordinat sumur usulan ──
+    targets = res["targets"]
+    if o.get("table") and len(targets) <= 25:
+        y = section(cx0 + 0.02, y - 2 * u, cx1 - cx0 - 0.04, f"KOORDINAT {o['target']['name'].upper()}")
+        df = res.get("df")
+        stat_col = "Status Spasial" if df is not None and "Status Spasial" in df.columns else (
+            "Kesimpulan Overlap" if df is not None and "Kesimpulan Overlap" in df.columns else None)
+        rows = []
+        for i, t in enumerate(targets):
+            r = [str(i + 1), t["name"], f"{t['lat']:.6f}", f"{t['lon']:.6f}"]
+            if stat_col:
+                r.append(str(df[stat_col].iloc[i]).replace("Overlap: ", "OV: "))
+            rows.append(r)
+        labels = ["No", "Nama", "Lat", "Long"] + (["Status"] if stat_col else [])
+        row_h = 10.5 * u
+        h_tab = row_h * (len(rows) + 1)
+        tb = pa.table(cellText=rows, colLabels=labels, cellLoc="center", transform=T,
+                      bbox=[cx0 + 0.02, y - h_tab, cx1 - cx0 - 0.04, h_tab])
+        tb.auto_set_font_size(False)
+        tb.set_fontsize(5.6 if land else 5.4)
+        widths = [0.07, 0.25, 0.22, 0.24] + ([0.22] if stat_col else [])
+        sw = sum(widths)
+        for (r, c), cell in tb.get_celld().items():
+            cell.set_width(widths[c] / sw * (cx1 - cx0 - 0.04))
+            cell.set_linewidth(0.4)
+            cell.set_edgecolor("#999999")
+            if r == 0:
+                cell.set_facecolor(hdr)
+                cell.get_text().set_color("white")
+                cell.get_text().set_fontweight("bold")
+            else:
+                cell.set_facecolor("#F2F2F2" if r % 2 else "white")
+                if stat_col and c == len(labels) - 1:
+                    v = rows[r - 1][-1]
+                    cell.set_facecolor("#C6EFCE" if v in ("LOLOS", "Tidak Overlap") else "#FFC7CE")
+        y = y - h_tab - 8 * u
+    next_col()
+
+    # ── peta inset (lokasi) mengisi sisa ruang ──
+    avail = y - foot_top - 22 * u
+    if o.get("inset") and avail > 0.12:
+        y = section(cx0 + 0.02, y - 2 * u, cx1 - cx0 - 0.04, "PETA LOKASI")
+        x0, x1, y0, y1 = view
+        box_w = (cx1 - cx0 - 0.06) * pan_rect[2]
+        box_h = (y - foot_top - 8 * u) * pan_rect[3]
+        side = min(box_w * fw, box_h * fh)        # kotak persegi (inci)
+        iw, ih = side / fw, side / fh
+        ix = pan_rect[0] + (cx0 + (cx1 - cx0) / 2) * pan_rect[2] - iw / 2
+        iy = pan_rect[1] + (y - 2 * u) * pan_rect[3] - ih
+        ia = fig.add_axes([ix, iy, iw, ih])
+        _draw_inset(fig, ia, o, view, k, targets, side)
+
+
 def render_map(res, o):
     import textwrap
     import matplotlib
@@ -550,9 +838,15 @@ def render_map(res, o):
 
     land = o["orient"] == "Landscape"
     fw, fh = (11.69, 8.27) if land else (8.27, 11.69)
-    if o["panel"]:
-        map_rect = [0.03, 0.06, 0.66, 0.88] if land else [0.06, 0.35, 0.88, 0.62]
-        pan_rect = [0.71, 0.06, 0.27, 0.88] if land else [0.06, 0.03, 0.88, 0.30]
+    layout = o.get("layout", LAYOUTS[0])
+    strip_rect = None
+    if layout == LAYOUTS[0]:   # peta besar + strip info di bawah
+        map_rect = [0.025, 0.195, 0.95, 0.785] if land else [0.05, 0.17, 0.90, 0.81]
+        strip_rect = [0.025, 0.025, 0.95, 0.15] if land else [0.05, 0.025, 0.90, 0.125]
+        pan_rect = None
+    elif layout == LAYOUTS[1]:  # panel samping
+        map_rect = [0.03, 0.06, 0.66, 0.88] if land else [0.06, 0.40, 0.88, 0.57]
+        pan_rect = [0.71, 0.06, 0.27, 0.88] if land else [0.06, 0.03, 0.88, 0.34]
     else:
         map_rect, pan_rect = [0.05, 0.06, 0.9, 0.86], None
     # samakan rasio extent dengan kotak peta
@@ -704,73 +998,22 @@ def render_map(res, o):
             ax.text(sx + i * seg, sy + hh * 1.4, unit(v) if i == 2 else f"{v:g}" if L < 1000 else f"{v / 1000:g}",
                     ha="center", va="bottom", fontsize=6.5, zorder=10)
     if attrib:
-        ax.text(0.995, 0.005, attrib, transform=ax.transAxes, ha="right", va="bottom", fontsize=5,
+        ax.text(0.004, 0.996, attrib, transform=ax.transAxes, ha="left", va="top", fontsize=5,
                 color="white", path_effects=[pe.withStroke(linewidth=1.5, foreground="black")], zorder=10)
 
+    # strip bawah
+    if strip_rect:
+        _draw_strip(fig, strip_rect, fw, fh, o, handles)
+        if o.get("inset"):
+            side = min(map_rect[2] * fw, map_rect[3] * fh) * 0.24
+            iw, ih = side / fw, side / fh
+            pad = 0.08 / fw
+            ia = fig.add_axes([map_rect[0] + map_rect[2] - iw - pad, map_rect[1] + 0.08 / fh, iw, ih])
+            _draw_inset(fig, ia, o, (x0, x1, y0, y1), k, targets, side)
     # panel info
-    if pan_rect:
-        pa = fig.add_axes(pan_rect)
-        pa.set_xticks([])
-        pa.set_yticks([])
-        for sp in pa.spines.values():
-            sp.set_linewidth(1.2)
-        sc = 7.3 / (pan_rect[3] * fh)  # jarak baris konsisten (inci) walau tinggi panel beda
-        T = pa.transAxes
-        wrap = 34 if land else 100
-        y = 1 - 0.03 * sc
-        if o["org"]:
-            pa.text(0.5, y, o["org"], ha="center", va="top", fontsize=8, fontweight="bold", transform=T)
-            y -= 0.032 * sc
-        t = "\n".join(textwrap.wrap(o["title"], 26 if land else 70)) or " "
-        pa.text(0.5, y, t, ha="center", va="top", fontsize=12, fontweight="bold", transform=T)
-        y -= 0.036 * sc * (t.count("\n") + 1)
-        if o["subtitle"]:
-            st_ = "\n".join(textwrap.wrap(o["subtitle"], wrap))
-            pa.text(0.5, y, st_, ha="center", va="top", fontsize=8, style="italic", transform=T)
-            y -= 0.024 * sc * (st_.count("\n") + 1)
-        y -= 0.008 * sc
-        pa.plot([0.03, 0.97], [y, y], color="black", lw=0.8, transform=T)
-        y -= 0.015 * sc
-
-        foot = []
-        if o["source"]:
-            foot.append("Sumber data: " + o["source"])
-        foot.append("Sistem koordinat: WGS 84 (EPSG:4326)")
-        if o["author"]:
-            foot.append("Dibuat oleh: " + o["author"])
-        if o["date"]:
-            foot.append("Tanggal: " + o["date"])
-
-        # landscape: semua bertumpuk; portrait: kiri legenda, kanan keterangan + footer
-        lx, rx = 0.05, (0.05 if land else 0.56)
-        yl = yr = y
-        if not land:
-            pa.plot([0.53, 0.53], [0.03, y], color="black", lw=0.6, transform=T)
-        if o["legend"] and handles:
-            pa.text(lx, yl, "LEGENDA", ha="left", va="top", fontsize=9, fontweight="bold", transform=T)
-            yl -= 0.022 * sc
-            leg = pa.legend(handles=handles, loc="upper left", bbox_to_anchor=(lx - 0.03, yl), frameon=False,
-                            fontsize=7.5 if land else 7, handlelength=1.8, labelspacing=0.6,
-                            borderaxespad=0)
-            fig.canvas.draw()
-            yl = leg.get_window_extent().transformed(T.inverted()).y0 - 0.012 * sc
-        if land:
-            yr = yl
-        cw = 34 if land else 52
-        if o["notes"]:
-            if land:
-                pa.plot([0.03, 0.97], [yr, yr], color="black", lw=0.8, transform=T)
-                yr -= 0.012 * sc
-            pa.text(rx, yr, "KETERANGAN", ha="left", va="top", fontsize=9, fontweight="bold", transform=T)
-            yr -= 0.022 * sc
-            nt = "\n".join(sum((textwrap.wrap(line, cw) or [""] for line in o["notes"].splitlines()), []))
-            pa.text(rx, yr, nt, ha="left", va="top", fontsize=7.5 if land else 7, transform=T, linespacing=1.4)
-        ft = "\n".join(sum((textwrap.wrap(f, cw + 6) for f in foot), []))
-        ftxt = pa.text(rx, 0.02 * sc, ft, ha="left", va="bottom", fontsize=6.5, transform=T, linespacing=1.4)
-        fig.canvas.draw()
-        top = ftxt.get_window_extent().transformed(T.inverted()).y1 + 0.008 * sc
-        pa.plot([rx - 0.02, 0.97], [top, top], color="black", lw=0.8, transform=T)
-    else:
+    elif pan_rect:
+        _draw_panel(fig, ax, pan_rect, fw, fh, land, o, res, handles, (x0, x1, y0, y1), k)
+    elif not strip_rect:
         fig.text(0.5, 0.965, o["title"], ha="center", va="top", fontsize=14, fontweight="bold")
         if o["legend"] and handles:
             ax.legend(handles=handles, loc="lower right", fontsize=7, framealpha=0.9)
@@ -985,6 +1228,9 @@ def map_section(res):
         author = c2.text_input("Dibuat oleh", "", key="m_author")
         date = c2.text_input("Tanggal", pd.Timestamp.now(tz="Asia/Jakarta").strftime("%d %B %Y"), key="m_date")
         instansi = c2.text_input("Instansi / kop (opsional)", "", key="m_org")
+        tgt_name = c1.text_input("Nama sumur target di legenda", "Sumur Usulan", key="lt_name",
+                                 help="Contoh: Sumur Usulan PT BSE, Titik Bor Baru, dll.")
+        hdr_color = c2.color_picker("Warna header panel", "#1F4E78", key="m_hdr")
     with t2:
         c1, c2, c3 = st.columns(3)
         basemap = c1.selectbox("Basemap", list(BASEMAPS.keys()), key="m_base")
@@ -998,19 +1244,22 @@ def map_section(res):
         show_scale = c2.checkbox("Skala", True, key="m_scale")
         show_grid = c2.checkbox("Grid koordinat", True, key="m_grid")
         show_lines = c2.checkbox("Garis ke sumur terdekat", False, key="m_lines")
-        show_panel = c2.checkbox("Panel info (judul, keterangan) di samping peta", True, key="m_panel")
+        layout = c1.selectbox("Tata letak", LAYOUTS, key="m_layout",
+                              help="Strip bawah = peta paling besar, judul & legenda ringkas di bawah.")
+        show_inset = c2.checkbox("Peta inset lokasi", True, key="m_inset")
+        show_table = c2.checkbox("Tabel koordinat (khusus panel samping)", True, key="m_table")
         auto_buf = max(150.0, _span_m(targets) * 0.6)
         buf_m = c3.number_input("Jarak tepi peta dari sumur target (m)", 20.0, 20000.0,
                                 float(round(auto_buf, -1)), 10.0, key="m_buf")
         label_size = c3.slider("Ukuran label", 5, 14, 8, key="m_lsize")
+        inset_scale = c3.slider("Skala peta inset (x lebar peta utama)", 3, 30, 8, key="m_iscale")
     with t3:
         st.markdown("**Sumur target**")
         c1, c2, c3 = st.columns(3)
         tgt = {"show": c1.checkbox("Tampilkan", True, key="lt_show"),
                "label": c2.checkbox("Label nama", True, key="lt_lab"),
                "color": c3.color_picker("Warna", "#FF1744", key="lt_col"),
-               "name": "Sumur Target"}
-        tgt["name"] = st.text_input("Nama di legenda", "Sumur Usulan", key="lt_name")
+               "name": tgt_name}
         layers = []
         for k, a in enumerate(acuans):
             st.markdown(f"**{a['title']}**")
@@ -1040,9 +1289,10 @@ def map_section(res):
 
     opts = dict(title=title, subtitle=subtitle, notes=notes, source=source, author=author, date=date,
                 org=instansi, basemap=basemap, orient=orient, dpi=dpi, legend=show_legend,
-                north=show_north, scale=show_scale, grid=show_grid, lines=show_lines, panel=show_panel,
+                north=show_north, scale=show_scale, grid=show_grid, lines=show_lines, panel=layout != LAYOUTS[2], layout=layout,
                 buf_m=buf_m, label_size=label_size, target=tgt, layers=layers, polys=pstyles,
-                zoom=None if zoom_opt == "Otomatis" else int(zoom_opt), final_dpi=dpi)
+                zoom=None if zoom_opt == "Otomatis" else int(zoom_opt), final_dpi=dpi,
+                table=show_table, inset=show_inset, inset_scale=inset_scale, hdr_color=hdr_color)
     key = _opts_key(opts)
 
     st.markdown("#### 👁️ Preview")
