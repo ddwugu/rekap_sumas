@@ -373,6 +373,352 @@ def build_kmz(targets, acuans, nearest_all):
     return buf.getvalue()
 
 
+# ── RENDER PETA ──────────────────────────────────────────────────────────────
+
+import math
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+
+R_MERC = 6378137.0
+HALF = math.pi * R_MERC
+BASEMAPS = {
+    "Satelit (Esri World Imagery)": ("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+                                     "Basemap: Esri World Imagery", 19),
+    "Topografi (Esri World Topo)": ("https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}",
+                                    "Basemap: Esri World Topographic", 19),
+    "OpenStreetMap": ("https://tile.openstreetmap.org/{z}/{x}/{y}.png", "Basemap: © OpenStreetMap contributors", 19),
+    "Tanpa basemap": (None, "", 0),
+}
+
+
+def to_merc(lon, lat):
+    x = np.radians(np.asarray(lon, float)) * R_MERC
+    y = np.log(np.tan(np.pi / 4 + np.radians(np.asarray(lat, float)) / 2)) * R_MERC
+    return x, y
+
+
+def from_merc(x, y):
+    lon = np.degrees(np.asarray(x, float) / R_MERC)
+    lat = np.degrees(2 * np.arctan(np.exp(np.asarray(y, float) / R_MERC)) - np.pi / 2)
+    return lon, lat
+
+
+def _span_m(targets):
+    lats = [t["lat"] for t in targets]
+    lons = [t["lon"] for t in targets]
+    return max(float(haversine_vec(min(lats), min(lons), np.array([max(lats)]), np.array([max(lons)]))[0]), 1.0)
+
+
+@lru_cache(maxsize=2048)
+def _tile(url, z, x, y):
+    import requests
+    from PIL import Image
+    r = requests.get(url.format(z=z, x=x, y=y), timeout=15,
+                     headers={"User-Agent": "rekap-sumas-map/1.0 (streamlit)"})
+    r.raise_for_status()
+    return Image.open(io.BytesIO(r.content)).convert("RGB")
+
+
+def fetch_basemap(key, x0, x1, y0, y1, px_target=1800):
+    """Ambil & gabung tile XYZ untuk extent Web Mercator. Return (img, extent) atau (None, None)."""
+    url, _, zmax = BASEMAPS[key]
+    if not url:
+        return None, None
+    from PIL import Image
+    width = x1 - x0
+    z = int(np.clip(round(math.log2(2 * HALF * px_target / (256 * width))), 1, zmax))
+    while True:
+        n = 2 ** z
+        tx0, tx1 = int((x0 + HALF) / (2 * HALF) * n), int((x1 + HALF) / (2 * HALF) * n)
+        ty0, ty1 = int((HALF - y1) / (2 * HALF) * n), int((HALF - y0) / (2 * HALF) * n)
+        if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) <= 64 or z <= 1:
+            break
+        z -= 1
+    coords = [(x, y) for y in range(ty0, ty1 + 1) for x in range(tx0, tx1 + 1)]
+    with ThreadPoolExecutor(8) as ex:
+        tiles = list(ex.map(lambda c: _tile(url, z, c[0], c[1]), coords))
+    mosaic = Image.new("RGB", ((tx1 - tx0 + 1) * 256, (ty1 - ty0 + 1) * 256))
+    for (x, y), im in zip(coords, tiles):
+        mosaic.paste(im.resize((256, 256)), ((x - tx0) * 256, (y - ty0) * 256))
+    ext = (tx0 / n * 2 * HALF - HALF, (tx1 + 1) / n * 2 * HALF - HALF,
+           HALF - (ty1 + 1) / n * 2 * HALF, HALF - ty0 / n * 2 * HALF)
+    return np.asarray(mosaic), ext
+
+
+def _dms(v, pos_lbl, neg_lbl):
+    a = abs(v)
+    d = int(a)
+    m = int((a - d) * 60)
+    s = (a - d - m / 60) * 3600
+    return f"{d}°{m:02d}'{s:04.1f}\" {pos_lbl if v >= 0 else neg_lbl}"
+
+
+def _nice(v):
+    for n in [5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000, 10000, 20000, 25000, 50000]:
+        if n >= v:
+            return n
+    return 100000
+
+
+def _poly_paths(geom):
+    from matplotlib.path import Path
+    polys = [geom] if geom.geom_type == "Polygon" else [g for g in getattr(geom, "geoms", []) if g.geom_type == "Polygon"]
+    for pg in polys:
+        verts, codes = [], []
+        for ring in [pg.exterior] + list(pg.interiors):
+            x, y = to_merc(*np.array(ring.coords).T[:2])
+            pts = list(zip(x, y))
+            verts += pts
+            codes += [Path.MOVETO] + [Path.LINETO] * (len(pts) - 2) + [Path.CLOSEPOLY]
+        yield Path(verts, codes)
+
+
+def render_map(res, o):
+    import textwrap
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.patheffects as pe
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch, PathPatch, Polygon as MPoly, Rectangle
+    from matplotlib.ticker import FuncFormatter
+    from shapely.geometry import box
+
+    targets = res["targets"]
+    warn = ""
+    tx, ty = to_merc([t["lon"] for t in targets], [t["lat"] for t in targets])
+    lat0 = float(np.mean([t["lat"] for t in targets]))
+    k = 1 / math.cos(math.radians(lat0))  # skala Mercator
+    b = o["buf_m"] * k
+    x0, x1, y0, y1 = tx.min() - b, tx.max() + b, ty.min() - b, ty.max() + b
+
+    land = o["orient"] == "Landscape"
+    fw, fh = (11.69, 8.27) if land else (8.27, 11.69)
+    if o["panel"]:
+        map_rect = [0.03, 0.06, 0.66, 0.88] if land else [0.06, 0.35, 0.88, 0.62]
+        pan_rect = [0.71, 0.06, 0.27, 0.88] if land else [0.06, 0.03, 0.88, 0.30]
+    else:
+        map_rect, pan_rect = [0.05, 0.06, 0.9, 0.86], None
+    # samakan rasio extent dengan kotak peta
+    box_ratio = (map_rect[2] * fw) / (map_rect[3] * fh)
+    cx, cy, w, h = (x0 + x1) / 2, (y0 + y1) / 2, x1 - x0, y1 - y0
+    if w / h < box_ratio:
+        w = h * box_ratio
+    else:
+        h = w / box_ratio
+    x0, x1, y0, y1 = cx - w / 2, cx + w / 2, cy - h / 2, cy + h / 2
+
+    fig = plt.figure(figsize=(fw, fh), dpi=o["dpi"])
+    fig.patch.set_facecolor("white")
+    ax = fig.add_axes(map_rect)
+    ax.set_xlim(x0, x1)
+    ax.set_ylim(y0, y1)
+    ax.set_facecolor("#F4F4F0")
+
+    attrib = BASEMAPS[o["basemap"]][1]
+    try:
+        img, ext = fetch_basemap(o["basemap"], x0, x1, y0, y1)
+        if img is not None:
+            ax.imshow(img, extent=ext, interpolation="bilinear", zorder=0)
+    except Exception as e:  # noqa: BLE001
+        warn = f"Basemap gagal dimuat ({e}). Peta dibuat tanpa basemap."
+        attrib = ""
+    ax.set_xlim(x0, x1)
+    ax.set_ylim(y0, y1)
+
+    halo = [pe.withStroke(linewidth=2.5, foreground="white")]
+    handles = []
+    lon_min, lat_min = from_merc(x0, y0)
+    lon_max, lat_max = from_merc(x1, y1)
+    view = box(float(lon_min), float(lat_min), float(lon_max), float(lat_max))
+
+    # polygon
+    for p in o["polys"]:
+        if not p["show"]:
+            continue
+        g = p["geom"].intersection(view.buffer(0.01))
+        if g.is_empty:
+            continue
+        fc = p["color"] if p["fill"] != "Border saja" else "none"
+        alpha_f = {"Border saja": 0, "Isi transparan": p["alpha"], "Isi penuh": 0.85}[p["fill"]]
+        for path in _poly_paths(g):
+            if fc != "none":
+                ax.add_patch(PathPatch(path, facecolor=fc, edgecolor="none", alpha=alpha_f, zorder=2))
+            ax.add_patch(PathPatch(path, facecolor="none", edgecolor=p["color"], lw=p["lw"], zorder=3))
+        handles.append(Patch(facecolor=fc if fc != "none" else "none", edgecolor=p["color"],
+                             alpha=None, linewidth=p["lw"], label=p["name"]))
+        if fc != "none":
+            handles[-1].set_facecolor(matplotlib.colors.to_rgba(p["color"], alpha_f))
+
+    # garis ke terdekat
+    for lay, a, near in zip(o["layers"], res["acuans"], res["nearest_all"]):
+        if o["lines"] and lay["show"]:
+            for t, r, x, y in zip(targets, near, tx, ty):
+                nx, ny = to_merc(r["lon"], r["lat"])
+                ax.plot([x, nx], [y, ny], color=lay["color"], lw=1, ls="--", zorder=4)
+
+    # titik acuan
+    for lay, a, near in zip(o["layers"], res["acuans"], res["nearest_all"]):
+        if not lay["show"]:
+            continue
+        if lay["mode"] == "Semua dalam area peta":
+            pts = [(p["name"], p["lon"], p["lat"]) for p in a["points"]
+                   if lon_min <= p["lon"] <= lon_max and lat_min <= p["lat"] <= lat_max]
+        else:
+            seen = {}
+            for r in near:
+                seen[(r["lon"], r["lat"])] = (r["name"], r["lon"], r["lat"])
+            pts = list(seen.values())
+        if not pts:
+            continue
+        px, py = to_merc([p[1] for p in pts], [p[2] for p in pts])
+        ax.scatter(px, py, s=45, marker=lay["marker"], c=lay["color"], edgecolors="black",
+                   linewidths=0.7, zorder=5)
+        if lay["label"]:
+            near_keys = {(r["lon"], r["lat"]) for r in near}
+            for (nm, lo, la), x, y in zip(pts, px, py):
+                if lay["mode"] == "Hanya terdekat" or (lo, la) in near_keys:
+                    nm = split_name(nm, a.get("delim", ""), a.get("cut", ""))[0] if a.get("delim") else nm
+                    ax.annotate(nm, (x, y), xytext=(5, -9), textcoords="offset points",
+                                fontsize=o["label_size"] - 1, color="black", path_effects=halo, zorder=6)
+        handles.append(Line2D([], [], marker=lay["marker"], ls="none", markerfacecolor=lay["color"],
+                              markeredgecolor="black", markersize=7, label=lay["name"]))
+        if o["lines"]:
+            handles.append(Line2D([], [], color=lay["color"], ls="--", lw=1, label=f"Jarak ke {lay['name']}"))
+
+    # sumur target
+    tg = o["target"]
+    if tg["show"]:
+        ax.scatter(tx, ty, s=70, marker="o", c=tg["color"], edgecolors="white", linewidths=1.2, zorder=7)
+        if tg["label"]:
+            for t, x, y in zip(targets, tx, ty):
+                ax.annotate(t["name"], (x, y), xytext=(6, 4), textcoords="offset points",
+                            fontsize=o["label_size"], fontweight="bold", color="black",
+                            path_effects=halo, zorder=8)
+        handles.insert(0, Line2D([], [], marker="o", ls="none", markerfacecolor=tg["color"],
+                                 markeredgecolor="white", markersize=8, label=tg["name"]))
+
+    # grid koordinat
+    if o["grid"]:
+        ax.grid(True, ls="--", lw=0.5, color="white", alpha=0.7, zorder=1)
+        ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: _dms(float(from_merc(v, 0)[0]), "BT", "BB")))
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: _dms(float(from_merc(0, v)[1]), "LU", "LS")))
+        ax.tick_params(labelsize=6, direction="in", top=True, right=True)
+        ax.locator_params(nbins=5)
+        for lab in ax.get_yticklabels():
+            lab.set_rotation(90)
+            lab.set_va("center")
+    else:
+        ax.set_xticks([])
+        ax.set_yticks([])
+    for sp in ax.spines.values():
+        sp.set_linewidth(1.2)
+
+    # arah utara
+    if o["north"]:
+        nx_, ny_, sz = 0.93, 0.86, 0.045
+        ax.add_patch(MPoly([[nx_, ny_ + sz], [nx_ - sz * 0.45, ny_ - sz * 0.6], [nx_, ny_ - sz * 0.25]],
+                           closed=True, transform=ax.transAxes, fc="black", ec="black", zorder=9))
+        ax.add_patch(MPoly([[nx_, ny_ + sz], [nx_ + sz * 0.45, ny_ - sz * 0.6], [nx_, ny_ - sz * 0.25]],
+                           closed=True, transform=ax.transAxes, fc="white", ec="black", zorder=9))
+        ax.text(nx_, ny_ + sz + 0.015, "U", transform=ax.transAxes, ha="center", va="bottom",
+                fontsize=12, fontweight="bold", path_effects=halo, zorder=9)
+
+    # skala
+    if o["scale"]:
+        real_w = (x1 - x0) / k
+        L = _nice(real_w / 5)
+        seg = L / 2 * k
+        sx, sy = x0 + (x1 - x0) * 0.04, y0 + (y1 - y0) * 0.05
+        hh = (y1 - y0) * 0.012
+        ax.add_patch(Rectangle((sx - seg * 0.12, sy - hh * 0.8), seg * 2.3, hh * 3.6, fc="white",
+                               ec="none", alpha=0.85, zorder=9))
+        for i in range(2):
+            ax.add_patch(Rectangle((sx + i * seg, sy), seg, hh, fc="black" if i == 0 else "white",
+                                   ec="black", lw=0.8, zorder=10))
+        unit = (lambda v: f"{v / 1000:g} km") if L >= 1000 else (lambda v: f"{v:g} m")
+        for i, v in enumerate([0, L / 2, L]):
+            ax.text(sx + i * seg, sy + hh * 1.4, unit(v) if i == 2 else f"{v:g}" if L < 1000 else f"{v / 1000:g}",
+                    ha="center", va="bottom", fontsize=6.5, zorder=10)
+    if attrib:
+        ax.text(0.995, 0.005, attrib, transform=ax.transAxes, ha="right", va="bottom", fontsize=5,
+                color="white", path_effects=[pe.withStroke(linewidth=1.5, foreground="black")], zorder=10)
+
+    # panel info
+    if pan_rect:
+        pa = fig.add_axes(pan_rect)
+        pa.set_xticks([])
+        pa.set_yticks([])
+        for sp in pa.spines.values():
+            sp.set_linewidth(1.2)
+        sc = 7.3 / (pan_rect[3] * fh)  # jarak baris konsisten (inci) walau tinggi panel beda
+        T = pa.transAxes
+        wrap = 34 if land else 100
+        y = 1 - 0.03 * sc
+        if o["org"]:
+            pa.text(0.5, y, o["org"], ha="center", va="top", fontsize=8, fontweight="bold", transform=T)
+            y -= 0.032 * sc
+        t = "\n".join(textwrap.wrap(o["title"], 26 if land else 70)) or " "
+        pa.text(0.5, y, t, ha="center", va="top", fontsize=12, fontweight="bold", transform=T)
+        y -= 0.036 * sc * (t.count("\n") + 1)
+        if o["subtitle"]:
+            st_ = "\n".join(textwrap.wrap(o["subtitle"], wrap))
+            pa.text(0.5, y, st_, ha="center", va="top", fontsize=8, style="italic", transform=T)
+            y -= 0.024 * sc * (st_.count("\n") + 1)
+        y -= 0.008 * sc
+        pa.plot([0.03, 0.97], [y, y], color="black", lw=0.8, transform=T)
+        y -= 0.015 * sc
+
+        foot = []
+        if o["source"]:
+            foot.append("Sumber data: " + o["source"])
+        foot.append("Sistem koordinat: WGS 84 (EPSG:4326)")
+        if o["author"]:
+            foot.append("Dibuat oleh: " + o["author"])
+        if o["date"]:
+            foot.append("Tanggal: " + o["date"])
+
+        # landscape: semua bertumpuk; portrait: kiri legenda, kanan keterangan + footer
+        lx, rx = 0.05, (0.05 if land else 0.56)
+        yl = yr = y
+        if not land:
+            pa.plot([0.53, 0.53], [0.03, y], color="black", lw=0.6, transform=T)
+        if o["legend"] and handles:
+            pa.text(lx, yl, "LEGENDA", ha="left", va="top", fontsize=9, fontweight="bold", transform=T)
+            yl -= 0.022 * sc
+            leg = pa.legend(handles=handles, loc="upper left", bbox_to_anchor=(lx - 0.03, yl), frameon=False,
+                            fontsize=7.5 if land else 7, handlelength=1.8, labelspacing=0.6,
+                            borderaxespad=0)
+            fig.canvas.draw()
+            yl = leg.get_window_extent().transformed(T.inverted()).y0 - 0.012 * sc
+        if land:
+            yr = yl
+        cw = 34 if land else 52
+        if o["notes"]:
+            if land:
+                pa.plot([0.03, 0.97], [yr, yr], color="black", lw=0.8, transform=T)
+                yr -= 0.012 * sc
+            pa.text(rx, yr, "KETERANGAN", ha="left", va="top", fontsize=9, fontweight="bold", transform=T)
+            yr -= 0.022 * sc
+            nt = "\n".join(sum((textwrap.wrap(line, cw) or [""] for line in o["notes"].splitlines()), []))
+            pa.text(rx, yr, nt, ha="left", va="top", fontsize=7.5 if land else 7, transform=T, linespacing=1.4)
+        ft = "\n".join(sum((textwrap.wrap(f, cw + 6) for f in foot), []))
+        ftxt = pa.text(rx, 0.02 * sc, ft, ha="left", va="bottom", fontsize=6.5, transform=T, linespacing=1.4)
+        fig.canvas.draw()
+        top = ftxt.get_window_extent().transformed(T.inverted()).y1 + 0.008 * sc
+        pa.plot([rx - 0.02, 0.97], [top, top], color="black", lw=0.8, transform=T)
+    else:
+        fig.text(0.5, 0.965, o["title"], ha="center", va="top", fontsize=14, fontweight="bold")
+        if o["legend"] and handles:
+            ax.legend(handles=handles, loc="lower right", fontsize=7, framealpha=0.9)
+
+    out_png, out_pdf = io.BytesIO(), io.BytesIO()
+    fig.savefig(out_png, format="png", dpi=o["dpi"])
+    fig.savefig(out_pdf, format="pdf")
+    plt.close(fig)
+    return out_png.getvalue(), out_pdf.getvalue(), warn
+
+
 # ── UI ───────────────────────────────────────────────────────────────────────
 
 
@@ -440,33 +786,43 @@ def main():
                     pr = c2.selectbox("Rule", rules, key=f"pr{i}")
                     poly_inputs.append({"file": pf, "name": pn, "rule": pr})
 
-    if not st.button("🚀 PROSES", type="primary", use_container_width=True):
-        return
+    if st.button("🚀 PROSES", type="primary", width="stretch"):
+        res = run_process(f_target, acuan_inputs, poly_inputs, use_poly)
+        if res:
+            st.session_state["res"] = res
+            st.session_state.pop("map_png", None)
+            st.session_state.pop("map_pdf", None)
 
-    # validasi
+    res = st.session_state.get("res")
+    if res:
+        show_results(res)
+        map_section(res)
+
+
+def run_process(f_target, acuan_inputs, poly_inputs, use_poly):
     if not f_target:
         st.error("Upload file target dulu.")
-        return
+        return None
     for k, a in enumerate(acuan_inputs, 1):
         if not a["files"]:
             st.error(f"Acuan {k} belum ada file.")
-            return
+            return None
         if len(a["files"]) > MAX_FILE_PER_ACUAN:
             st.error(f"Acuan {k}: maksimal {MAX_FILE_PER_ACUAN} file.")
-            return
+            return None
         if a["dekat_m"] and a["dekat_m"] <= a["ov_m"]:
             st.error(f"Acuan {k}: batas Dekat harus lebih besar dari batas Overlap (atau isi 0).")
-            return
+            return None
     if use_poly and not poly_inputs:
         st.error("Polygon Classifier aktif, upload minimal 1 polygon.")
-        return
+        return None
 
     with st.spinner("Memproses..."):
         try:
             targets = parse_points(read_kml_bytes(f_target.name, f_target.getvalue()))
             if not targets:
                 st.error("Tidak ada titik di file target.")
-                return
+                return None
             for i, t in enumerate(targets, 1):
                 t["name"] = t["name"] or f"Titik {i}"
 
@@ -483,31 +839,41 @@ def main():
                     flist.append((lab, len(p)))
                 if not pts:
                     st.error(f"Acuan '{a['title']}' tidak punya titik.")
-                    return
+                    return None
                 title = unique_title(a["title"], used)
-                acuans.append({**a, "title": title, "points": pts, "files": flist,
+                acuans.append({**{k: v for k, v in a.items() if k != "files"}, "title": title,
+                               "points": pts, "files": flist,
                                "info_title": unique_title(a["info_title"], used) if a["delim"] else ""})
 
             polygons = []
             pused = set(used)
-            for p in poly_inputs:
-                g = parse_polygons(read_kml_bytes(p["file"].name, p["file"].getvalue()))
-                if g is None:
-                    st.warning(f"Tidak ada polygon di {p['file'].name}, dilewati.")
-                    continue
-                polygons.append({"name": unique_title(p["name"], pused), "rule": p["rule"], "geom": g})
+            if use_poly:
+                for p in poly_inputs:
+                    g = parse_polygons(read_kml_bytes(p["file"].name, p["file"].getvalue()))
+                    if g is None:
+                        st.warning(f"Tidak ada polygon di {p['file'].name}, dilewati.")
+                        continue
+                    polygons.append({"name": unique_title(p["name"], pused), "rule": p["rule"], "geom": g})
 
             df, status_cols, poly_cols, nearest_all = build_result(targets, acuans, polygons)
+            tl = file_label(f_target.name)
+            return {"df": df, "status_cols": status_cols, "poly_cols": poly_cols,
+                    "nearest_all": nearest_all, "targets": targets, "acuans": acuans,
+                    "polygons": polygons, "tl": tl,
+                    "xls": build_excel(df, status_cols, poly_cols, polygons, acuans, tl, len(targets)),
+                    "kmz": build_kmz(targets, acuans, nearest_all)}
         except Exception as e:  # noqa: BLE001
             st.error(f"Error: {e}")
             import traceback
             st.code(traceback.format_exc())
-            return
+            return None
 
-    tl = file_label(f_target.name)
-    st.success(f"{len(targets)} sumur target dicek ke {len(acuans)} acuan"
+
+def show_results(res):
+    df, acuans, polygons, tl = res["df"], res["acuans"], res["polygons"], res["tl"]
+    st.markdown("---")
+    st.success(f"{len(res['targets'])} sumur target dicek ke {len(acuans)} acuan"
                + (f" dan {len(polygons)} polygon." if polygons else "."))
-
     metrics = []
     for a in acuans:
         n_ov = int((df[f"Status Overlap {a['title']}"] == "OVERLAP").sum())
@@ -519,16 +885,109 @@ def main():
         for col, (lab, val) in zip(st.columns(len(row)), row):
             col.metric(lab, val)
 
-    st.dataframe(df, use_container_width=True, height=420)
-
-    xls = build_excel(df, status_cols, poly_cols, polygons, acuans, tl, len(targets))
-    kmz = build_kmz(targets, acuans, nearest_all)
+    st.dataframe(df, width="stretch", height=420)
     c1, c2 = st.columns(2)
-    c1.download_button("📥 Download Excel", xls, f"Cek_Overlap_{tl}.xlsx".replace(" ", "_"),
+    c1.download_button("📥 Download Excel", res["xls"], f"Cek_Overlap_{tl}.xlsx".replace(" ", "_"),
                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                       use_container_width=True, type="primary")
-    c2.download_button("📥 Download KMZ (sumur terdekat)", kmz, f"Terdekat_{tl}.kmz".replace(" ", "_"),
-                       "application/vnd.google-earth.kmz", use_container_width=True)
+                       width="stretch", type="primary")
+    c2.download_button("📥 Download KMZ (sumur terdekat)", res["kmz"], f"Terdekat_{tl}.kmz".replace(" ", "_"),
+                       "application/vnd.google-earth.kmz", width="stretch")
+
+
+# ── PETA (OPSIONAL) ──────────────────────────────────────────────────────────
+
+DEF_COLORS = ["#FFD400", "#1E90FF", "#00C853", "#AA00FF", "#FF8C00",
+              "#00E5FF", "#FF4FA3", "#FFFFFF", "#8D6E63", "#B0BEC5"]
+POLY_COLORS = ["#FFFF00", "#FF0000", "#00FFFF", "#FF00FF", "#FFA500"]
+MARKERS = ["s", "^", "D", "v", "P", "X", "h", "*", "p", "o"]
+
+
+def map_section(res):
+    st.markdown("---")
+    if not st.checkbox("🗺️ Buat gambar peta (opsional)", key="mk_map"):
+        return
+    targets, acuans, polygons = res["targets"], res["acuans"], res["polygons"]
+
+    t1, t2, t3, t4 = st.tabs(["📝 Teks", "🧭 Elemen Peta", "📍 Layer Titik", "🟨 Layer Polygon"])
+    with t1:
+        c1, c2 = st.columns(2)
+        title = c1.text_input("Judul peta", "PETA LOKASI SUMUR USULAN", key="m_title")
+        subtitle = c1.text_input("Sub judul", f"Hasil Cek Overlap & Spasial – {res['tl']}", key="m_sub")
+        notes = c1.text_area("Keterangan", "", key="m_notes", height=110,
+                             placeholder="Contoh: Sumur 1–7 tidak lolos spasial karena berada di dalam Tahura.")
+        source = c2.text_input("Sumber data", ", ".join(a["title"] for a in acuans), key="m_src")
+        author = c2.text_input("Dibuat oleh", "", key="m_author")
+        date = c2.text_input("Tanggal", pd.Timestamp.now(tz="Asia/Jakarta").strftime("%d %B %Y"), key="m_date")
+        instansi = c2.text_input("Instansi / kop (opsional)", "", key="m_org")
+    with t2:
+        c1, c2, c3 = st.columns(3)
+        basemap = c1.selectbox("Basemap", list(BASEMAPS.keys()), key="m_base")
+        orient = c1.radio("Orientasi kertas", ["Landscape", "Portrait"], horizontal=True, key="m_orient")
+        dpi = c1.select_slider("Resolusi (DPI)", [100, 150, 200, 300], value=200, key="m_dpi")
+        show_legend = c2.checkbox("Legenda", True, key="m_leg")
+        show_north = c2.checkbox("Arah utara", True, key="m_north")
+        show_scale = c2.checkbox("Skala", True, key="m_scale")
+        show_grid = c2.checkbox("Grid koordinat", True, key="m_grid")
+        show_lines = c2.checkbox("Garis ke sumur terdekat", False, key="m_lines")
+        show_panel = c2.checkbox("Panel info (judul, keterangan) di samping peta", True, key="m_panel")
+        auto_buf = max(150.0, _span_m(targets) * 0.6)
+        buf_m = c3.number_input("Jarak tepi peta dari sumur target (m)", 20.0, 20000.0,
+                                float(round(auto_buf, -1)), 10.0, key="m_buf")
+        label_size = c3.slider("Ukuran label", 5, 14, 8, key="m_lsize")
+    with t3:
+        st.markdown("**Sumur target**")
+        c1, c2, c3 = st.columns(3)
+        tgt = {"show": c1.checkbox("Tampilkan", True, key="lt_show"),
+               "label": c2.checkbox("Label nama", True, key="lt_lab"),
+               "color": c3.color_picker("Warna", "#FF1744", key="lt_col"),
+               "name": "Sumur Target"}
+        tgt["name"] = st.text_input("Nama di legenda", "Sumur Usulan", key="lt_name")
+        layers = []
+        for k, a in enumerate(acuans):
+            st.markdown(f"**{a['title']}**")
+            c1, c2, c3, c4 = st.columns([1, 2, 1, 1])
+            layers.append({
+                "show": c1.checkbox("Tampilkan", True, key=f"la_show{k}"),
+                "mode": c2.radio("Titik", ["Hanya terdekat", "Semua dalam area peta"], key=f"la_mode{k}",
+                                 horizontal=True),
+                "label": c3.checkbox("Label", True, key=f"la_lab{k}"),
+                "color": c4.color_picker("Warna", DEF_COLORS[k % 10], key=f"la_col{k}"),
+                "name": a["title"], "marker": MARKERS[k % 10]})
+    with t4:
+        pstyles = []
+        if not polygons:
+            st.info("Tidak ada polygon (Polygon Classifier tidak dipakai).")
+        for i, p in enumerate(polygons):
+            st.markdown(f"**{p['name']}**")
+            c1, c2, c3, c4, c5 = st.columns([1, 1, 2, 1, 1])
+            pstyles.append({
+                "show": c1.checkbox("Tampilkan", True, key=f"lp_show{i}"),
+                "color": c2.color_picker("Warna", POLY_COLORS[i % 5], key=f"lp_col{i}"),
+                "fill": c3.radio("Gaya", ["Border saja", "Isi transparan", "Isi penuh"], key=f"lp_fill{i}",
+                                 horizontal=True),
+                "alpha": c4.slider("Transparansi isi", 0.05, 0.9, 0.3, 0.05, key=f"lp_a{i}"),
+                "lw": c5.slider("Tebal garis", 0.5, 5.0, 1.5, 0.5, key=f"lp_lw{i}"),
+                "name": p["name"], "geom": p["geom"]})
+
+    if st.button("🖼️ Render Peta", type="primary", width="stretch"):
+        opts = dict(title=title, subtitle=subtitle, notes=notes, source=source, author=author, date=date,
+                    org=instansi, basemap=basemap, orient=orient, dpi=dpi, legend=show_legend,
+                    north=show_north, scale=show_scale, grid=show_grid, lines=show_lines, panel=show_panel,
+                    buf_m=buf_m, label_size=label_size, target=tgt, layers=layers, polys=pstyles)
+        with st.spinner("Membuat peta..."):
+            png, pdf, warn = render_map(res, opts)
+        if warn:
+            st.warning(warn)
+        st.session_state["map_png"], st.session_state["map_pdf"] = png, pdf
+
+    if st.session_state.get("map_png"):
+        st.image(st.session_state["map_png"], width="stretch")
+        c1, c2 = st.columns(2)
+        fn = f"Peta_{res['tl']}".replace(" ", "_")
+        c1.download_button("📥 Download PNG", st.session_state["map_png"], f"{fn}.png", "image/png",
+                           width="stretch", type="primary")
+        c2.download_button("📥 Download PDF", st.session_state["map_pdf"], f"{fn}.pdf", "application/pdf",
+                           width="stretch")
 
 
 if __name__ == "__main__":
